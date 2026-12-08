@@ -9,6 +9,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -345,6 +346,233 @@ namespace Microsoft.VisualStudio.Services.Agent.Tests.Worker
                         _taskServer
                             .Verify(x => x.GetTaskContentZipAsync(It.IsAny<Guid>(), It.IsAny<TaskVersion>(), It.IsAny<CancellationToken>()), Times.Once());
                     }
+                }
+            }
+            finally
+            {
+                Teardown();
+            }
+        }
+
+        // Agents on different hosts can share one _tasks folder, so nothing in-process can coordinate them.
+        [Fact]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        public async Task DownloadsSameTaskConcurrentlyIntoSharedFolder()
+        {
+            const int AgentCount = 8;
+            try
+            {
+                using (var tokenSource = new CancellationTokenSource())
+                using (var _hc = Setup(tokenSource))
+                {
+                    Pipelines.TaskStep task = CreateSharedTask(_hc, out string destDirectory);
+                    byte[] zip = CreateSharedTaskZip();
+
+                    // Hold every download until all the agents have found the cache empty.
+                    int waiting = 0;
+                    var allWaiting = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    SetupSharedTaskDownload(async () =>
+                    {
+                        if (Interlocked.Increment(ref waiting) == AgentCount)
+                        {
+                            allWaiting.SetResult(true);
+                        }
+
+                        await allWaiting.Task;
+                        return new MemoryStream(zip);
+                    });
+
+                    await Task.WhenAll(Enumerable.Range(0, AgentCount).Select(_ => Task.Run(async () =>
+                    {
+                        await CreateTaskManager(_hc).DownloadAsync(_ec.Object, new[] { task });
+                        AssertSharedTaskIsComplete(destDirectory);
+                    })));
+
+                    AssertSharedTaskIsComplete(destDirectory);
+                    Assert.Empty(Directory.GetDirectories(_hc.GetDirectory(WellKnownDirectory.Tasks), "_temp_*"));
+                }
+            }
+            finally
+            {
+                Teardown();
+            }
+        }
+
+        [Fact]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        public async Task KeepsTaskCompletedByAnotherAgentDuringDownload()
+        {
+            try
+            {
+                using (var tokenSource = new CancellationTokenSource())
+                using (var _hc = Setup(tokenSource))
+                {
+                    Pipelines.TaskStep task = CreateSharedTask(_hc, out string destDirectory);
+                    byte[] zip = CreateSharedTaskZip();
+                    string fileOfOtherAgent = Path.Combine(destDirectory, "written-by-other-agent.txt");
+
+                    int downloads = 0;
+                    SetupSharedTaskDownload(async () =>
+                    {
+                        if (Interlocked.Increment(ref downloads) == 1)
+                        {
+                            await CreateTaskManager(_hc).DownloadAsync(_ec.Object, new[] { task });
+                            File.WriteAllText(fileOfOtherAgent, string.Empty);
+                        }
+
+                        return new MemoryStream(zip);
+                    });
+
+                    await _taskManager.DownloadAsync(_ec.Object, new[] { task });
+
+                    Assert.Equal(2, downloads);
+                    Assert.True(File.Exists(fileOfOtherAgent));
+                    AssertSharedTaskIsComplete(destDirectory);
+                }
+            }
+            finally
+            {
+                Teardown();
+            }
+        }
+
+        // The other agent has moved its copy into place, but has not written the watermark yet or was killed before it.
+        [Fact]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        public async Task DoesNotReplaceFilesOfCompleteTaskWithoutWatermark()
+        {
+            try
+            {
+                using (var tokenSource = new CancellationTokenSource())
+                using (var _hc = Setup(tokenSource))
+                {
+                    Pipelines.TaskStep task = CreateSharedTask(_hc, out string destDirectory);
+                    byte[] zip = CreateSharedTaskZip();
+                    ExtractSharedTask(zip, destDirectory);
+                    var originalTime = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                    foreach (string file in SharedTaskFiles.Keys)
+                    {
+                        File.SetLastWriteTimeUtc(Path.Combine(destDirectory, file), originalTime);
+                    }
+
+                    SetupSharedTaskDownload(() => Task.FromResult<Stream>(new MemoryStream(zip)));
+
+                    await _taskManager.DownloadAsync(_ec.Object, new[] { task });
+
+                    AssertSharedTaskIsComplete(destDirectory);
+                    foreach (string file in SharedTaskFiles.Keys)
+                    {
+                        Assert.Equal(originalTime, File.GetLastWriteTimeUtc(Path.Combine(destDirectory, file)));
+                    }
+                }
+            }
+            finally
+            {
+                Teardown();
+            }
+        }
+
+        [Theory]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RepairsTaskWithWatermarkButNoTaskJson(bool directoryExists)
+        {
+            try
+            {
+                using (var tokenSource = new CancellationTokenSource())
+                using (var _hc = Setup(tokenSource))
+                {
+                    Pipelines.TaskStep task = CreateSharedTask(_hc, out string destDirectory);
+                    byte[] zip = CreateSharedTaskZip();
+                    ExtractSharedTask(zip, destDirectory);
+                    File.Delete(Path.Combine(destDirectory, Constants.Path.TaskJsonFile));
+                    File.Delete(Path.Combine(destDirectory, "index.js"));
+                    if (!directoryExists)
+                    {
+                        Directory.Delete(destDirectory, recursive: true);
+                    }
+
+                    File.WriteAllText(destDirectory + ".completed", string.Empty);
+
+                    int downloads = 0;
+                    SetupSharedTaskDownload(() =>
+                    {
+                        downloads++;
+                        return Task.FromResult<Stream>(new MemoryStream(zip));
+                    });
+
+                    await _taskManager.DownloadAsync(_ec.Object, new[] { task });
+                    AssertSharedTaskIsComplete(destDirectory);
+
+                    await _taskManager.DownloadAsync(_ec.Object, new[] { task });
+                    Assert.Equal(1, downloads);
+                }
+            }
+            finally
+            {
+                Teardown();
+            }
+        }
+
+        [Fact]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        public async Task RepairsTaskLeftByInterruptedExtraction()
+        {
+            try
+            {
+                using (var tokenSource = new CancellationTokenSource())
+                using (var _hc = Setup(tokenSource))
+                {
+                    Pipelines.TaskStep task = CreateSharedTask(_hc, out string destDirectory);
+                    byte[] zip = CreateSharedTaskZip();
+                    Directory.CreateDirectory(destDirectory);
+                    File.WriteAllText(Path.Combine(destDirectory, Constants.Path.TaskJsonFile), SharedTaskFiles[Constants.Path.TaskJsonFile]);
+                    File.WriteAllText(Path.Combine(destDirectory, "index.js"), "trunc");
+
+                    SetupSharedTaskDownload(() => Task.FromResult<Stream>(new MemoryStream(zip)));
+
+                    await _taskManager.DownloadAsync(_ec.Object, new[] { task });
+
+                    AssertSharedTaskIsComplete(destDirectory);
+                }
+            }
+            finally
+            {
+                Teardown();
+            }
+        }
+
+        // The watermark is already there, so task.json must come last or a partial repair would look complete.
+        [Fact]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        public async Task FailedRepairDoesNotMakeTaskLookComplete()
+        {
+            try
+            {
+                using (var tokenSource = new CancellationTokenSource())
+                using (var _hc = Setup(tokenSource))
+                {
+                    Pipelines.TaskStep task = CreateSharedTask(_hc, out string destDirectory);
+                    byte[] zip = CreateSharedTaskZip();
+                    string blockedFile = Path.Combine(destDirectory, "zz-last.js");
+                    Directory.CreateDirectory(blockedFile);
+                    File.WriteAllText(destDirectory + ".completed", string.Empty);
+
+                    SetupSharedTaskDownload(() => Task.FromResult<Stream>(new MemoryStream(zip)));
+
+                    await Assert.ThrowsAnyAsync<Exception>(() => _taskManager.DownloadAsync(_ec.Object, new[] { task }));
+                    Assert.False(File.Exists(Path.Combine(destDirectory, Constants.Path.TaskJsonFile)));
+
+                    Directory.Delete(blockedFile);
+                    await _taskManager.DownloadAsync(_ec.Object, new[] { task });
+                    AssertSharedTaskIsComplete(destDirectory);
                 }
             }
             finally
@@ -775,6 +1003,86 @@ namespace Microsoft.VisualStudio.Services.Agent.Tests.Worker
             };
         }
 
+        private static readonly Dictionary<string, string> SharedTaskFiles = CreateSharedTaskFiles();
+
+        private static Dictionary<string, string> CreateSharedTaskFiles()
+        {
+            var files = new Dictionary<string, string>
+            {
+                [Constants.Path.TaskJsonFile] = "{ \"name\": \"Shared\" }",
+                ["index.js"] = "console.log('index');",
+                ["zz-last.js"] = "console.log('last');"
+            };
+            for (int i = 0; i < 50; i++)
+            {
+                files[Path.Combine("node_modules", $"module{i}", "lib", "index.js")] = $"module.exports = {i};";
+            }
+
+            return files;
+        }
+
+        private static Pipelines.TaskStep CreateSharedTask(TestHostContext hc, out string destDirectory)
+        {
+            var reference = new Pipelines.TaskStepDefinitionReference()
+            {
+                Name = "Shared",
+                Version = "1.2.3",
+                Id = Guid.NewGuid()
+            };
+            destDirectory = Path.Combine(hc.GetDirectory(WellKnownDirectory.Tasks), $"{reference.Name}_{reference.Id}", reference.Version);
+            return new Pipelines.TaskStep() { Enabled = true, Reference = reference };
+        }
+
+        private static byte[] CreateSharedTaskZip()
+        {
+            using (var stream = new MemoryStream())
+            {
+                using (var archive = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true))
+                {
+                    foreach (KeyValuePair<string, string> file in SharedTaskFiles)
+                    {
+                        using (var writer = new StreamWriter(archive.CreateEntry(file.Key.Replace('\\', '/')).Open()))
+                        {
+                            writer.Write(file.Value);
+                        }
+                    }
+                }
+
+                return stream.ToArray();
+            }
+        }
+
+        private static void ExtractSharedTask(byte[] zip, string directory)
+        {
+            using (var archive = new ZipArchive(new MemoryStream(zip)))
+            {
+                archive.ExtractToDirectory(directory);
+            }
+        }
+
+        private static TaskManager CreateTaskManager(TestHostContext hc)
+        {
+            var taskManager = new TaskManager();
+            taskManager.Initialize(hc);
+            return taskManager;
+        }
+
+        private void SetupSharedTaskDownload(Func<Task<Stream>> download)
+        {
+            _taskServer
+                .Setup(x => x.GetTaskContentZipAsync(It.IsAny<Guid>(), It.IsAny<TaskVersion>(), It.IsAny<CancellationToken>()))
+                .Returns(download);
+        }
+
+        private static void AssertSharedTaskIsComplete(string directory)
+        {
+            Assert.True(File.Exists(directory + ".completed"));
+            foreach (KeyValuePair<string, string> file in SharedTaskFiles)
+            {
+                Assert.Equal(file.Value, File.ReadAllText(Path.Combine(directory, file.Key)));
+            }
+        }
+
         private Stream GetZipStream()
         {
             // Locate the test data folder containing the task.json.
@@ -813,7 +1121,7 @@ namespace Microsoft.VisualStudio.Services.Agent.Tests.Worker
             _hc.SetSingleton<IJobServer>(_jobServer.Object);
             _hc.SetSingleton<ITaskServer>(_taskServer.Object);
 
-            String fingerprint = String.Empty;
+            String fingerprint = null;
             if (signatureVerificationEnabled)
             {
                 fingerprint = "FAKEFINGERPRINT";

@@ -8,6 +8,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -176,7 +177,7 @@ namespace Microsoft.VisualStudio.Services.Agent.Worker
             Boolean signingEnabled = (settings.SignatureVerification != null && settings.SignatureVerification.Mode != SignatureVerificationMode.None);
             Boolean alwaysExtractTask = signingEnabled || settings.AlwaysExtractTask;
 
-            if (File.Exists(destDirectory + ".completed") && !alwaysExtractTask)
+            if (!alwaysExtractTask && IsTaskComplete(destDirectory))
             {
                 executionContext.Debug($"Task '{task.Name}' already downloaded at '{destDirectory}'.");
                 return;
@@ -194,9 +195,12 @@ namespace Microsoft.VisualStudio.Services.Agent.Worker
                 return;
             }
 
-            // delete existing task folder.
-            Trace.Verbose(StringUtil.Format("Deleting task destination folder: {0}", destDirectory));
-            IOUtil.DeleteDirectory(destDirectory, CancellationToken.None);
+            if (alwaysExtractTask)
+            {
+                // delete existing task folder.
+                Trace.Verbose(StringUtil.Format("Deleting task destination folder: {0}", destDirectory));
+                IOUtil.DeleteDirectory(destDirectory, CancellationToken.None);
+            }
 
             // Inform the user that a download is taking place. The download could take a while if
             // the task zip is large. It would be nice to print the localized name, but it is not
@@ -297,12 +301,18 @@ namespace Microsoft.VisualStudio.Services.Agent.Worker
                     // Copy downloaded zip to the cache on disk for future extraction.
                     executionContext.Debug($"Copying from {zipFile} to {taskZipPath}");
                     File.Copy(zipFile, taskZipPath);
-                }
 
-                // We need to extract the zip regardless of whether or not signing is enabled because the task.json metadata for the task is used in JobExtension.InitializeJob.
-                // This is fine because we overwrite the contents at task run time.
-                Directory.CreateDirectory(destDirectory);
-                ExtractZip(zipFile, destDirectory);
+                    // We need to extract the zip regardless of whether or not signing is enabled because the task.json metadata for the task is used in JobExtension.InitializeJob.
+                    // This is fine because we overwrite the contents at task run time.
+                    Directory.CreateDirectory(destDirectory);
+                    ExtractZip(zipFile, destDirectory);
+                }
+                else
+                {
+                    string extractedDirectory = Path.Combine(tempDirectory, "task");
+                    ZipFile.ExtractToDirectory(zipFile, extractedDirectory);
+                    PublishTask(extractedDirectory, destDirectory);
+                }
 
                 executionContext.Debug($"Task '{task.Name}' has been downloaded into '{(signingEnabled ? taskZipPath : destDirectory)}'.");
                 Trace.Info("Finished getting task.");
@@ -446,6 +456,97 @@ namespace Microsoft.VisualStudio.Services.Agent.Worker
             ZipFile.ExtractToDirectory(zipFile, destinationDirectory);
             Trace.Verbose("Create watermark file to indicate task download succeed.");
             File.WriteAllText(destinationDirectory + ".completed", DateTime.UtcNow.ToString());
+        }
+
+        private static bool IsTaskComplete(string taskDirectory)
+        {
+            return File.Exists(taskDirectory + ".completed") &&
+                File.Exists(Path.Combine(taskDirectory, Constants.Path.TaskJsonFile));
+        }
+
+        /// <summary>
+        /// Moves an extracted task into the task cache. Agents on other hosts can share the cache and publish
+        /// the same task at the same time, so this never deletes the destination: another agent may be using it.
+        /// </summary>
+        private void PublishTask(string extractedDirectory, string destDirectory)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(destDirectory));
+            try
+            {
+                Directory.Move(extractedDirectory, destDirectory);
+            }
+            catch (IOException ex)
+            {
+                Trace.Info($"Could not move the task to '{destDirectory}': {ex.Message}");
+                if (IsTaskComplete(destDirectory))
+                {
+                    Trace.Info("Using the copy completed by another agent.");
+                    return;
+                }
+
+                Trace.Info("Adding the files that are missing or different in the existing copy.");
+                AddMissingFiles(extractedDirectory, destDirectory);
+            }
+
+            Trace.Verbose("Create watermark file to indicate task download succeed.");
+            string watermarkFile = destDirectory + ".completed";
+            try
+            {
+                File.WriteAllText(watermarkFile, DateTime.UtcNow.ToString());
+            }
+            catch (IOException ex) when (File.Exists(watermarkFile))
+            {
+                Trace.Info($"Another agent is writing the watermark file: {ex.Message}");
+            }
+        }
+
+        private void AddMissingFiles(string sourceDirectory, string destDirectory)
+        {
+            Directory.CreateDirectory(destDirectory);
+            foreach (string directory in Directory.GetDirectories(sourceDirectory, "*", SearchOption.AllDirectories))
+            {
+                Directory.CreateDirectory(Path.Combine(destDirectory, Path.GetRelativePath(sourceDirectory, directory)));
+            }
+
+            // A stale watermark may exist, and then task.json is what makes the task look complete. It has to be the last one.
+            IEnumerable<string> files = Directory.GetFiles(sourceDirectory, "*", SearchOption.AllDirectories)
+                .Select(file => Path.GetRelativePath(sourceDirectory, file))
+                .OrderBy(file => string.Equals(file, Constants.Path.TaskJsonFile, StringComparison.OrdinalIgnoreCase));
+
+            foreach (string file in files)
+            {
+                string source = Path.Combine(sourceDirectory, file);
+                string target = Path.Combine(destDirectory, file);
+                if (HasSameContent(source, target))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    File.Move(source, target, overwrite: true);
+                }
+                catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && HasSameContent(source, target))
+                {
+                    // Windows does not replace a file that is in use.
+                    Trace.Info($"Another agent has already added '{target}': {ex.Message}");
+                }
+            }
+        }
+
+        private static bool HasSameContent(string source, string target)
+        {
+            if (!File.Exists(target) || new FileInfo(source).Length != new FileInfo(target).Length)
+            {
+                return false;
+            }
+
+            // IOUtil.GetFileHash opens the file exclusively, which would break an agent that is using it.
+            using (FileStream sourceStream = File.OpenRead(source))
+            using (FileStream targetStream = File.OpenRead(target))
+            {
+                return SHA256.HashData(sourceStream).AsSpan().SequenceEqual(SHA256.HashData(targetStream));
+            }
         }
 
         private string GetDirectory(Pipelines.TaskStepDefinitionReference task)
